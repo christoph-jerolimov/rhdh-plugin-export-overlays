@@ -5,6 +5,9 @@
 # was published. The nightly sweep reads those tags, but a bad artifact stayed undetected
 # until the next night, and only if it sat at a tier the schedule happened to cover. This
 # closes that window to the length of one publish run.
+#
+# The run reports itself as a `publish` commit status on the pushed commit: `pending`
+# while it runs, then the combined verdict of the publish and the smoke.
 name: Publish RHDH Release Dynamic Plugin Images
 
 on:
@@ -17,6 +20,31 @@ permissions:
   contents: read
 
 jobs:
+  # A `publish` commit status on the pushed commit, so the branch's commit list shows a
+  # publish in flight without opening the Actions tab. `pending` is the only "running"
+  # state the status API has. Nothing waits on this job: failing to report must never
+  # hold up or fail the publish itself.
+  status-pending:
+    name: Set pending publish status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Set pending commit status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: 'pending',
+              description: 'publish running',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              context: 'publish',
+            });
+
   export:
     uses: redhat-developer/rhdh-plugin-export-overlays/.github/workflows/publish-release-branch-workspace-plugins.yaml@main
     permissions:
@@ -156,3 +184,64 @@ jobs:
           # a shard that produced nothing, so a missing report must fail on its own.
           if-no-files-found: error
           retention-days: 7
+
+  # Closes the status `status-pending` opened. `always()`, so a cancelled run does not
+  # leave the commit pending forever. It also needs `status-pending`, purely for order:
+  # were that job still queued when this one finished, its `pending` would land last.
+  status:
+    name: Set final publish status
+    needs:
+      - status-pending
+      - export
+      - published
+      - smoke
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Set final commit status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPORT_RESULT: ${{ needs.export.result }}
+          PUBLISHED_RESULT: ${{ needs.published.result }}
+          SMOKE_RESULT: ${{ needs.smoke.result }}
+        with:
+          script: |
+            const { EXPORT_RESULT, PUBLISHED_RESULT, SMOKE_RESULT } = process.env;
+            const results = [EXPORT_RESULT, PUBLISHED_RESULT, SMOKE_RESULT];
+
+            let state;
+            let description;
+            if (results.includes('cancelled')) {
+              state = 'error';
+              description = 'publish cancelled';
+            } else if (EXPORT_RESULT !== 'success') {
+              state = 'failure';
+              description = 'publish failed';
+            } else if (PUBLISHED_RESULT !== 'success') {
+              state = 'failure';
+              description = 'published; could not resolve what to smoke test';
+            } else if (SMOKE_RESULT === 'success') {
+              state = 'success';
+              description = 'published and smoke tested';
+            } else if (SMOKE_RESULT === 'skipped') {
+              // `smoke` is skipped only when `published` found no workspace to test.
+              state = 'success';
+              description = 'published; nothing to smoke test';
+            } else {
+              state = 'failure';
+              description = 'published; smoke test failed';
+            }
+            core.info(`export=${EXPORT_RESULT} published=${PUBLISHED_RESULT} smoke=${SMOKE_RESULT} -> ${state}`);
+
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state,
+              description,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              context: 'publish',
+            });
